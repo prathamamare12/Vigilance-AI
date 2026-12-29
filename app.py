@@ -48,7 +48,7 @@ from seed_data import (
     ingest_uploaded_video,
     ingest_video_url,
 )
-from stream_processor import analyze_video_stream
+from stream_processor import analyze_video_stream, resolve_web_stream_file
 from vlm_adapter import get_vlm_status
 
 # ---------------------------------------------------------------------------
@@ -739,14 +739,43 @@ def _image_to_b64(path: Optional[str]) -> Optional[str]:
     return base64.b64encode(Path(path).read_bytes()).decode("ascii")
 
 
+def _register_media_stream_url(feed: FeedSpec) -> Optional[str]:
+    """Register the web-ready MP4/WebM with Streamlit's MediaFileManager (/media/<hash>.mp4).
+
+    Streamlit's AppStaticFileHandler (app/static/...) forces Content-Type: text/plain and
+    X-Content-Type-Options: nosniff for .mp4 files, which causes <video> playback to fail on
+    Streamlit Community Cloud. MediaFileHandler serves proper video/mp4 with HTTP 206 byte-range
+    seeking — the exact same endpoint used by st.video().
+    """
+    try:
+        from streamlit.runtime import exists as st_runtime_exists, get_instance as st_get_runtime
+
+        if not st_runtime_exists():
+            return None
+        local_video = resolve_web_stream_file(feed.feed_id, feed.video_path)
+        if local_video is None or not local_video.exists():
+            return None
+        mime = "video/webm" if local_video.suffix.lower() == ".webm" else "video/mp4"
+        mgr = st_get_runtime().media_file_mgr
+        return mgr.add(
+            str(local_video),
+            mimetype=mime,
+            coordinates=f"vigilance_stream_{feed.feed_id}",
+            file_name=local_video.name,
+        )
+    except Exception:
+        return None
+
+
 def build_dual_stream_html(
     feed: FeedSpec,
     stream_data: Dict[str, Any],
     suppressed: bool = False,
     mission_query: str = "",
+    stream_url_override: Optional[str] = None,
 ) -> str:
     """Render raw video player (MAIN SCREEN) + GPU-mirrored canvas-tracked DETECTION FRAME."""
-    stream_rel_url = feed.stream_url or ""
+    stream_rel_url = stream_url_override or feed.stream_url or ""
     samples_json = json.dumps(stream_data.get("samples") or [])
     feed_title = html.escape(f"{feed.display_name} • RAW VIDEO FEED")
     res_label = html.escape(f"{feed.resolution.replace('x', '×')} • {int(round(feed.fps))} FPS")
@@ -1072,8 +1101,16 @@ def build_dual_stream_html(
   }}
 
   rawVid.addEventListener("error", () => {{
+    const code = rawVid.error ? rawVid.error.code : 0;
+    const codeMap = {{
+      1: "aborted",
+      2: "network error",
+      3: "decode error",
+      4: "unsupported format or MIME type",
+    }};
+    const reason = codeMap[code] ? " (" + codeMap[code] + ")" : "";
     rawErr.style.display = "flex";
-    rawErr.textContent = "Unable to load stream: " + streamUrl;
+    rawErr.textContent = "Unable to load stream" + reason + ": " + streamUrl;
   }});
 
   function fmt(sec) {{
@@ -2023,11 +2060,13 @@ if st.session_state.show_replace_panel:
 af: Optional[IndexedFrame] = st.session_state.active_frame
 is_suppressed = bool(af and af.suppressed)
 
+media_stream_url = _register_media_stream_url(current_feed)
 dual_html = build_dual_stream_html(
     feed=current_feed,
     stream_data=current_stream_data,
     suppressed=is_suppressed,
     mission_query=st.session_state.mission_search,
+    stream_url_override=media_stream_url,
 )
 components.html(dual_html, height=625, scrolling=False)
 

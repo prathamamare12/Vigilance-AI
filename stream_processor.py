@@ -19,8 +19,11 @@ from schemas import EventType, FeedSpec, Severity, format_mmss
 WORKSPACE_ROOT = Path(__file__).resolve().parent
 STREAMS_CACHE_DIR = WORKSPACE_ROOT / "assets" / "streams"
 STATIC_STREAMS_DIR = WORKSPACE_ROOT / "static" / "streams"
-# Streamlit's AppStaticFileHandler rejects files >= 200 MB with "HTTP 404: File is too large".
+# Streamlit's AppStaticFileHandler rejects files >= 200 MB and serves .mp4 as text/plain;
+# transcode any video larger than 25 MB (or wider than 1920px) into a compact H.264 web proxy
+# so MediaFileManager (/media/<hash>.mp4) stays fast and RAM-safe on Streamlit Community Cloud.
 MAX_STATIC_STREAM_BYTES = 140 * 1024 * 1024
+MAX_WEB_PROXY_BYTES = 25 * 1024 * 1024
 
 # Curated semantic profiles for each discovered video asset in assets/Videos/
 VIDEO_PROFILES: Dict[str, Dict[str, Any]] = {
@@ -217,16 +220,19 @@ def _transcode_web_stream(src: Path, dst: Path, max_width: int = 1280) -> bool:
 
 
 def _needs_web_transcode(src: Path) -> bool:
-    """Return True if video exceeds Streamlit's static limit or uses a non-browser codec/container."""
-    if src.stat().st_size > MAX_STATIC_STREAM_BYTES:
+    """Return True if video is large, >1080p, or uses a non-browser codec/container."""
+    if src.stat().st_size > MAX_WEB_PROXY_BYTES:
         return True
     if src.suffix.lower() not in (".mp4", ".webm"):
         return True
     cap = cv2.VideoCapture(str(src))
     if not cap.isOpened():
         return True
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
     fourcc_int = int(cap.get(cv2.CAP_PROP_FOURCC))
     cap.release()
+    if width > 1920:
+        return True
     fourcc = "".join(chr((fourcc_int >> (8 * i)) & 0xFF) for i in range(4)).strip().lower()
     # Chromium HTML5 <video> reliably supports H.264 / VP8 / VP9.
     if fourcc and fourcc not in ("h264", "avc1", "x264", "vp80", "vp90", "vp09"):
@@ -234,8 +240,21 @@ def _needs_web_transcode(src: Path) -> bool:
     return False
 
 
+def resolve_web_stream_file(feed_id: str, video_path: Optional[str] = None) -> Optional[Path]:
+    """Return the local web-ready MP4/WebM path (preferring transcoded static/streams/ proxy)."""
+    for ext in (".mp4", ".webm"):
+        candidate = STATIC_STREAMS_DIR / f"{feed_id}{ext}"
+        if candidate.exists() and candidate.stat().st_size > 1024:
+            return candidate
+    if video_path:
+        src = Path(video_path)
+        if src.exists() and src.suffix.lower() in (".mp4", ".webm"):
+            return src
+    return None
+
+
 def publish_static_stream(video_path: str, feed_id: str) -> Optional[str]:
-    """Expose a video via Streamlit's static/ folder, transcoding if oversized or non-web codec."""
+    """Prepare a compact web-ready video proxy in static/streams/ and return its relative URL."""
     src = Path(video_path)
     if not src.exists():
         return None
@@ -245,8 +264,10 @@ def publish_static_stream(video_path: str, feed_id: str) -> Optional[str]:
 
     if needs_transcode:
         dst = STATIC_STREAMS_DIR / f"{feed_id}.mp4"
-        if dst.exists() and 1024 < dst.stat().st_size < MAX_STATIC_STREAM_BYTES:
-            return f"app/static/streams/{dst.name}?v={dst.stat().st_size}"
+        if dst.exists() and 1024 < dst.stat().st_size <= MAX_WEB_PROXY_BYTES * 2:
+            # Skip re-transcoding if a compact proxy already exists and is smaller than source.
+            if dst.stat().st_size < src_size or dst.stat().st_size <= MAX_WEB_PROXY_BYTES:
+                return f"app/static/streams/{dst.name}?v={dst.stat().st_size}"
         if dst.exists():
             try:
                 dst.unlink()
@@ -255,6 +276,13 @@ def publish_static_stream(video_path: str, feed_id: str) -> Optional[str]:
         _transcode_web_stream(src, dst, max_width=1280)
         if dst.exists() and dst.stat().st_size > 1024:
             return f"app/static/streams/{dst.name}?v={dst.stat().st_size}"
+        # Fall back to linking original if ffmpeg is unavailable and original is under static cap.
+        if src_size <= MAX_STATIC_STREAM_BYTES:
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copy2(src, dst)
+            return f"app/static/streams/{dst.name}?v={src_size}"
         return None
 
     ext = src.suffix.lower() or ".mp4"
