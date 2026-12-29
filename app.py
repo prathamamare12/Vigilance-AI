@@ -48,7 +48,11 @@ from seed_data import (
     ingest_uploaded_video,
     ingest_video_url,
 )
-from stream_processor import analyze_video_stream, resolve_web_stream_file
+from stream_processor import (
+    MAX_INLINE_VIDEO_BYTES,
+    analyze_video_stream,
+    resolve_web_stream_file,
+)
 from vlm_adapter import get_vlm_status
 
 # ---------------------------------------------------------------------------
@@ -733,20 +737,53 @@ st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 # ---------------------------------------------------------------------------
 
 
+@st.cache_data(max_entries=16, show_spinner=False)
+def _image_to_b64_cached(path_str: str, mtime_ns: int, size_bytes: int) -> str:
+    return base64.b64encode(Path(path_str).read_bytes()).decode("ascii")
+
+
 def _image_to_b64(path: Optional[str]) -> Optional[str]:
-    if not path or not Path(path).exists():
+    if not path:
         return None
-    return base64.b64encode(Path(path).read_bytes()).decode("ascii")
+    p = Path(path)
+    if not p.exists():
+        return None
+    st_info = p.stat()
+    try:
+        return _image_to_b64_cached(str(p), st_info.st_mtime_ns, st_info.st_size)
+    except Exception:
+        return base64.b64encode(p.read_bytes()).decode("ascii")
+
+
+@st.cache_data(max_entries=6, show_spinner=False)
+def _file_to_video_data_uri_cached(path_str: str, mtime_ns: int, size_bytes: int, mime: str) -> str:
+    b64 = base64.b64encode(Path(path_str).read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def _build_inline_video_data_uri(feed: FeedSpec) -> Optional[str]:
+    """Return a cached inline data:video/mp4;base64,... URI for zero-redirect iframe playback.
+
+    On Streamlit Community Cloud, requests from inside components.html() iframes to /media/ or
+    /app/static/ can hit share.streamlit.io auth redirects (HTTP 303 -> HTML login), causing
+    HTML5 MEDIA_ERR_SRC_NOT_SUPPORTED. Inlining the compact H.264 proxy bypasses auth redirects,
+    CORS, and MIME issues completely with instant seeking and zero network stutter.
+    """
+    local_video = resolve_web_stream_file(feed.feed_id, feed.video_path)
+    if local_video is None or not local_video.exists():
+        return None
+    st_info = local_video.stat()
+    if st_info.st_size <= 1024 or st_info.st_size > MAX_INLINE_VIDEO_BYTES:
+        return None
+    mime = "video/webm" if local_video.suffix.lower() == ".webm" else "video/mp4"
+    try:
+        return _file_to_video_data_uri_cached(str(local_video), st_info.st_mtime_ns, st_info.st_size, mime)
+    except Exception:
+        return None
 
 
 def _register_media_stream_url(feed: FeedSpec) -> Optional[str]:
-    """Register the web-ready MP4/WebM with Streamlit's MediaFileManager (/media/<hash>.mp4).
-
-    Streamlit's AppStaticFileHandler (app/static/...) forces Content-Type: text/plain and
-    X-Content-Type-Options: nosniff for .mp4 files, which causes <video> playback to fail on
-    Streamlit Community Cloud. MediaFileHandler serves proper video/mp4 with HTTP 206 byte-range
-    seeking — the exact same endpoint used by st.video().
-    """
+    """Fallback MediaFileManager URL (/media/<hash>.mp4) for oversized videos > MAX_INLINE_VIDEO_BYTES."""
     try:
         from streamlit.runtime import exists as st_runtime_exists, get_instance as st_get_runtime
 
@@ -1066,7 +1103,8 @@ def build_dual_stream_html(
   }} catch (e) {{
     origin = window.location.origin || "";
   }}
-  const streamUrl = REL_URL.startsWith("http")
+  const isInlineData = REL_URL.startsWith("data:");
+  const streamUrl = (REL_URL.startsWith("http") || isInlineData)
     ? REL_URL
     : (origin && origin !== "null" ? origin + "/" + REL_URL.replace(/^\\/+/, "") : "/" + REL_URL.replace(/^\\/+/, ""));
 
@@ -1109,8 +1147,9 @@ def build_dual_stream_html(
       4: "unsupported format or MIME type",
     }};
     const reason = codeMap[code] ? " (" + codeMap[code] + ")" : "";
+    const label = isInlineData ? "inline MP4 stream" : streamUrl;
     rawErr.style.display = "flex";
-    rawErr.textContent = "Unable to load stream" + reason + ": " + streamUrl;
+    rawErr.textContent = "Unable to load stream" + reason + ": " + label;
   }});
 
   function fmt(sec) {{
@@ -2060,7 +2099,8 @@ if st.session_state.show_replace_panel:
 af: Optional[IndexedFrame] = st.session_state.active_frame
 is_suppressed = bool(af and af.suppressed)
 
-media_stream_url = _register_media_stream_url(current_feed)
+inline_video_uri = _build_inline_video_data_uri(current_feed)
+media_stream_url = inline_video_uri or _register_media_stream_url(current_feed)
 dual_html = build_dual_stream_html(
     feed=current_feed,
     stream_data=current_stream_data,

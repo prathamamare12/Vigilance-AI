@@ -19,11 +19,13 @@ from schemas import EventType, FeedSpec, Severity, format_mmss
 WORKSPACE_ROOT = Path(__file__).resolve().parent
 STREAMS_CACHE_DIR = WORKSPACE_ROOT / "assets" / "streams"
 STATIC_STREAMS_DIR = WORKSPACE_ROOT / "static" / "streams"
-# Streamlit's AppStaticFileHandler rejects files >= 200 MB and serves .mp4 as text/plain;
-# transcode any video larger than 25 MB (or wider than 1920px) into a compact H.264 web proxy
-# so MediaFileManager (/media/<hash>.mp4) stays fast and RAM-safe on Streamlit Community Cloud.
+# Streamlit Community Cloud puts /media/ and /app/static/ behind share.streamlit.io auth
+# redirects (HTTP 303 -> HTML login), which breaks <video src="..."> inside components.html()
+# iframes with MEDIA_ERR_SRC_NOT_SUPPORTED. Keep transcoded H.264 proxies compact so they can
+# be inlined directly as cached data:video/mp4;base64,... URIs (zero redirects, instant seek).
 MAX_STATIC_STREAM_BYTES = 140 * 1024 * 1024
-MAX_WEB_PROXY_BYTES = 25 * 1024 * 1024
+MAX_WEB_PROXY_BYTES = 14 * 1024 * 1024
+MAX_INLINE_VIDEO_BYTES = 18 * 1024 * 1024
 
 # Curated semantic profiles for each discovered video asset in assets/Videos/
 VIDEO_PROFILES: Dict[str, Dict[str, Any]] = {
@@ -168,8 +170,8 @@ def get_profile_for_filename(filename: str) -> Dict[str, Any]:
     }
 
 
-def _transcode_web_stream(src: Path, dst: Path, max_width: int = 1280) -> bool:
-    """Transcode oversized 4K MP4 to compact H.264 yuv420p +faststart for Streamlit static serving."""
+def _transcode_web_stream(src: Path, dst: Path, max_width: int = 960, crf: int = 28) -> bool:
+    """Transcode video to compact H.264 yuv420p +faststart for fast inline & web playback."""
     ffmpeg_exe: Optional[str] = shutil.which("ffmpeg")
     if not ffmpeg_exe:
         try:
@@ -194,7 +196,7 @@ def _transcode_web_stream(src: Path, dst: Path, max_width: int = 1280) -> bool:
         "-preset",
         "veryfast",
         "-crf",
-        "26",
+        str(crf),
         "-pix_fmt",
         "yuv420p",
         "-movflags",
@@ -273,7 +275,10 @@ def publish_static_stream(video_path: str, feed_id: str) -> Optional[str]:
                 dst.unlink()
             except OSError:
                 pass
-        _transcode_web_stream(src, dst, max_width=1280)
+        _transcode_web_stream(src, dst, max_width=960, crf=28)
+        if dst.exists() and dst.stat().st_size > MAX_INLINE_VIDEO_BYTES:
+            # Second compact pass for long 4K uploads so inline iframe playback never redirects.
+            _transcode_web_stream(src, dst, max_width=640, crf=32)
         if dst.exists() and dst.stat().st_size > 1024:
             return f"app/static/streams/{dst.name}?v={dst.stat().st_size}"
         # Fall back to linking original if ffmpeg is unavailable and original is under static cap.
