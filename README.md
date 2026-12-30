@@ -1,5 +1,9 @@
 # VIGILANCE AI — External-Source Continuous Drone Security Analyst
 
+[![Live App](https://img.shields.io/badge/Live%20Demo-Streamlit%20Cloud-FF4B4B?logo=streamlit&logoColor=white)](https://vigilance-ai-phvnwcwexb8namwpsgvk3o.streamlit.app/)
+
+**Live Deployed App:** [https://vigilance-ai-phvnwcwexb8namwpsgvk3o.streamlit.app/](https://vigilance-ai-phvnwcwexb8namwpsgvk3o.streamlit.app/)
+
 A full-width, dark-themed, General Security drone analyst command center built with **Streamlit**, **OpenCV continuous multi-cue stream tracking**, **LangGraph** (checkpointing + human-in-the-loop interrupts), **Pydantic v2**, **Langfuse** observability (`.env`), and an open-source **VLM adapter slot** (`Qwen3-VL` / `Molmo 2`).
 
 Built for the **FlytBase Agentic AI Engineer** hiring assignment.
